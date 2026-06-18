@@ -28,6 +28,7 @@ export class HandTracker {
     this.lastVideoTime = -1;
     this.result = null; // 最近一次检测结果（含 landmarks）
     this.handsDistance = null; // 双手掌心距离（归一化），单/无手时为 null
+    this.singleHand = null; // 仅一只手时的掌心 {x,y}（归一化），否则 null
     this.ready = false;
   }
 
@@ -48,17 +49,53 @@ export class HandTracker {
   /** 开启摄像头并把流绑定到 video 元素。 */
   async startCamera(videoEl) {
     this.video = videoEl;
+
+    // 用 ideal 约束让浏览器协商分辨率，避免精确分辨率不被支持时超时
     const stream = await navigator.mediaDevices.getUserMedia({
-      video: { width: 1280, height: 720, facingMode: 'user' },
+      video: {
+        width: { ideal: 1280 },
+        height: { ideal: 720 },
+        facingMode: 'user',
+      },
       audio: false,
     });
     videoEl.srcObject = stream;
-    await new Promise((resolve) => {
-      videoEl.onloadedmetadata = () => {
-        videoEl.play();
+
+    // 等待元数据就绪（带超时保护，避免事件不触发时永久挂起）
+    await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => {
+        cleanup();
+        reject(new Error('视频元数据加载超时（摄像头可能被占用或无响应）'));
+      }, 10000);
+
+      const onReady = () => {
+        cleanup();
         resolve();
       };
+      const onError = () => {
+        cleanup();
+        reject(new Error('视频元素加载失败'));
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        videoEl.removeEventListener('loadedmetadata', onReady);
+        videoEl.removeEventListener('error', onError);
+      };
+
+      videoEl.addEventListener('loadedmetadata', onReady);
+      videoEl.addEventListener('error', onError);
+
+      // 若元数据已就绪则立即继续
+      if (videoEl.readyState >= 1) onReady();
     });
+
+    // 显式 await 播放，捕获自动播放被拒等情况
+    try {
+      await videoEl.play();
+    } catch (err) {
+      // 播放失败不致命，检测循环会在 readyState 就绪后继续
+      console.warn('video.play() 被拒绝或失败:', err);
+    }
   }
 
   /**
@@ -87,14 +124,21 @@ export class HandTracker {
     }
     this.result = res;
 
-    if (res.landmarks && res.landmarks.length >= 2) {
+    const n = res.landmarks ? res.landmarks.length : 0;
+    if (n >= 2) {
+      // 双手：计算掌心距离（缩放/成字用），单手位置清空
       const a = palmCenter(res.landmarks[0]);
       const b = palmCenter(res.landmarks[1]);
-      const dx = a.x - b.x;
-      const dy = a.y - b.y;
-      this.handsDistance = Math.hypot(dx, dy);
+      this.handsDistance = Math.hypot(a.x - b.x, a.y - b.y);
+      this.singleHand = null;
+    } else if (n === 1) {
+      // 单手：输出掌心位置（旋转用），距离保持上一值
+      this.singleHand = palmCenter(res.landmarks[0]);
+      this.handsDistance = null;
     } else {
-      this.handsDistance = null; // 不足两只手：保持上一值由 mapper 处理
+      // 无手
+      this.handsDistance = null;
+      this.singleHand = null;
     }
   }
 
